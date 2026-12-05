@@ -47,8 +47,10 @@ function Short-ModelBadge {
         return 'Antigravity'
     }
     $m = $Model.ToLowerInvariant()
+    if ($m -match 'neon') { return 'Neon' }
     if ($m -match 'hydrogen') { return 'Hydrogen' }
     if ($m -match 'carbon') { return 'Carbon' }
+    if ($m -match 'argon') { return 'Argon' }
     if ($m -match 'flash[-_]?lite') { return 'Flash Lite' }
     if ($m -match 'flash') { return 'Flash' }
     if ($m -match 'pro') { return 'Pro' }
@@ -278,19 +280,38 @@ function Get-LocalTranscriptSnapshot {
     return $snap
 }
 
+function Merge-HudPayload {
+    param($Parsed)
+    if ($null -eq $Parsed) { return $null }
+    $wave = @()
+    if ($null -ne $Parsed.current -and $null -ne $Parsed.current.recentStepTokens -and $Parsed.current.recentStepTokens.Count -gt 0) {
+        $wave = $Parsed.current.recentStepTokens
+    }
+    $lastUtc = [DateTime]::MinValue
+    if ($null -ne $Parsed.current -and $null -ne $Parsed.current.updatedAt -and [long]$Parsed.current.updatedAt -gt 0) {
+        $lastUtc = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$Parsed.current.updatedAt).UtcDateTime
+    }
+    $Parsed | Add-Member -NotePropertyName 'lastWriteUtc' -NotePropertyValue $lastUtc -Force
+    $Parsed | Add-Member -NotePropertyName 'waveTokens' -NotePropertyValue $wave -Force
+    return $Parsed
+}
+
+function Build-HudApiUrl {
+    param([switch]$ForceRefresh)
+    $url = $ApiUrl
+    $sep = if ($url.Contains('?')) { '&' } else { '?' }
+    $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if ($ForceRefresh) {
+        return "${url}${sep}refresh=1&_ts=${ts}"
+    }
+    return "${url}${sep}_ts=${ts}"
+}
+
 function Get-HudData {
     param([switch]$ForceRefresh)
-    $localSnap = Get-LocalTranscriptSnapshot
     if (-not [string]::IsNullOrWhiteSpace($ApiUrl)) {
         try {
-            $url = $ApiUrl
-            $sep = if ($url.Contains('?')) { '&' } else { '?' }
-            $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-            if ($ForceRefresh) {
-                $url = "${url}${sep}refresh=1&_ts=${ts}"
-            } else {
-                $url = "${url}${sep}_ts=${ts}"
-            }
+            $url = Build-HudApiUrl -ForceRefresh:$ForceRefresh
             $wc = New-Object System.Net.WebClient
             $wc.Encoding = [System.Text.Encoding]::UTF8
             $wc.CachePolicy = New-Object System.Net.Cache.RequestCachePolicy([System.Net.Cache.RequestCacheLevel]::NoCacheNoStore)
@@ -299,13 +320,7 @@ function Get-HudData {
                 if (-not [string]::IsNullOrWhiteSpace($raw)) {
                     $parsed = $raw | ConvertFrom-Json
                     if ($null -ne $parsed) {
-                        $wave = $localSnap.recentStepTokens
-                        if ($null -ne $parsed.current -and $null -ne $parsed.current.recentStepTokens -and $parsed.current.recentStepTokens.Count -gt 0) {
-                            $wave = $parsed.current.recentStepTokens
-                        }
-                        $parsed | Add-Member -NotePropertyName 'lastWriteUtc' -NotePropertyValue $localSnap.lastWriteUtc -Force
-                        $parsed | Add-Member -NotePropertyName 'waveTokens' -NotePropertyValue $wave -Force
-                        return $parsed
+                        return (Merge-HudPayload $parsed)
                     }
                 }
             } finally {
@@ -315,6 +330,7 @@ function Get-HudData {
             # Fallback to local transcript reader if sidecar API is temporarily unreachable
         }
     }
+    $localSnap = Get-LocalTranscriptSnapshot
     $localSnap | Add-Member -NotePropertyName 'waveTokens' -NotePropertyValue $localSnap.recentStepTokens -Force
     return $localSnap
 }
@@ -337,23 +353,72 @@ namespace Win32 {
         public int Bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
     public struct TargetWindowInfo {
         public IntPtr Hwnd;
+        public uint ProcessId;
+        public uint ThreadId;
         public bool IsIconic;
         public RECT Rect;
     }
 
     public static class HudNative {
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        public delegate void WinEventDelegate(
+            IntPtr hWinEventHook,
+            uint eventType,
+            IntPtr hwnd,
+            int idObject,
+            int idChild,
+            uint dwEventThread,
+            uint dwmsEventTime
+        );
+
+        private const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
+        private const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
+        private const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
+        private const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
+        private const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
+        private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+
+        private const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_FRAMECHANGED = 0x0020;
+
+        private const int SW_HIDE = 0;
+        private const int SW_SHOWNOACTIVATE = 4;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
 
         [DllImport("user32.dll")]
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsZoomed(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -370,9 +435,251 @@ namespace Win32 {
         [DllImport("user32.dll")]
         public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(
+            uint eventMin,
+            uint eventMax,
+            IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc,
+            uint idProcess,
+            uint idThread,
+            uint dwFlags
+        );
+
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
+        private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLong")]
+        private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")]
+        private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")]
+        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        private static IntPtr _hudHwnd = IntPtr.Zero;
+        private static IntPtr _targetHwnd = IntPtr.Zero;
+        private static uint _hookedPid = 0;
+        private static uint _hookedTid = 0;
+        private static IntPtr _locationHook = IntPtr.Zero;
+        private static IntPtr _stateHook = IntPtr.Zero;
+        private static WinEventDelegate _hookDelegate = OnWinEvent;
+        private static string _dockMode = "bottom-left";
+        private static int _lastX = int.MinValue;
+        private static int _lastY = int.MinValue;
+        private static bool _hudHiddenByTarget = false;
+
+        public static void PrepareHudWindow(IntPtr hudHwnd) {
+            if (hudHwnd == IntPtr.Zero) return;
+            _hudHwnd = hudHwnd;
+            try {
+                int disable = 1;
+                DwmSetWindowAttribute(hudHwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, sizeof(int));
+            } catch {}
+            try {
+                long exStyle = IntPtr.Size == 8
+                    ? GetWindowLongPtr64(hudHwnd, GWL_EXSTYLE).ToInt64()
+                    : GetWindowLong32(hudHwnd, GWL_EXSTYLE);
+                exStyle |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                if (IntPtr.Size == 8) {
+                    SetWindowLongPtr64(hudHwnd, GWL_EXSTYLE, new IntPtr(exStyle));
+                } else {
+                    SetWindowLong32(hudHwnd, GWL_EXSTYLE, (int)exStyle);
+                }
+                SetWindowPos(hudHwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            } catch {}
+        }
+
+        public static void SetDockMode(string mode) {
+            _dockMode = string.IsNullOrEmpty(mode) ? "bottom-left" : mode;
+            _lastX = int.MinValue;
+            _lastY = int.MinValue;
+        }
+
+        public static void AttachTarget(IntPtr hudHwnd, IntPtr targetHwnd, uint pid, uint tid) {
+            _hudHwnd = hudHwnd;
+            bool targetChanged = (_targetHwnd != targetHwnd) || (_hookedPid != pid) || (_hookedTid != tid);
+            _targetHwnd = targetHwnd;
+            if (!targetChanged && _locationHook != IntPtr.Zero) return;
+
+            UninstallHooks();
+            _targetHwnd = targetHwnd;
+            if (targetHwnd == IntPtr.Zero || pid == 0) return;
+
+            _hookedPid = pid;
+            _hookedTid = tid;
+            _locationHook = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                IntPtr.Zero,
+                _hookDelegate,
+                pid,
+                tid,
+                WINEVENT_OUTOFCONTEXT
+            );
+            _stateHook = SetWinEventHook(
+                EVENT_SYSTEM_MOVESIZESTART,
+                EVENT_SYSTEM_MINIMIZEEND,
+                IntPtr.Zero,
+                _hookDelegate,
+                pid,
+                tid,
+                WINEVENT_OUTOFCONTEXT
+            );
+            _lastX = int.MinValue;
+            _lastY = int.MinValue;
+        }
+
+        public static void UninstallHooks() {
+            if (_locationHook != IntPtr.Zero) {
+                try { UnhookWinEvent(_locationHook); } catch {}
+                _locationHook = IntPtr.Zero;
+            }
+            if (_stateHook != IntPtr.Zero) {
+                try { UnhookWinEvent(_stateHook); } catch {}
+                _stateHook = IntPtr.Zero;
+            }
+            _hookedPid = 0;
+            _hookedTid = 0;
+        }
+
+        private static void OnWinEvent(
+            IntPtr hWinEventHook,
+            uint eventType,
+            IntPtr hwnd,
+            int idObject,
+            int idChild,
+            uint dwEventThread,
+            uint dwmsEventTime
+        ) {
+            if (_hudHwnd == IntPtr.Zero || _targetHwnd == IntPtr.Zero) return;
+            if (hwnd != _targetHwnd) return;
+            if (eventType == EVENT_OBJECT_LOCATIONCHANGE && (idObject != 0 || idChild != 0)) return;
+            SyncHudPosition(false);
+        }
+
+        public static bool GetVisualWindowRect(IntPtr hWnd, out RECT rect) {
+            rect = new RECT();
+            if (hWnd == IntPtr.Zero) return false;
+            bool ok = false;
+            try {
+                ok = (DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT))) == 0);
+            } catch {
+                ok = false;
+            }
+            if (!ok) {
+                if (!GetWindowRect(hWnd, out rect)) return false;
+            }
+            if (IsZoomed(hWnd)) {
+                try {
+                    IntPtr hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+                    if (hMon != IntPtr.Zero) {
+                        MONITORINFO mi = new MONITORINFO();
+                        mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                        if (GetMonitorInfo(hMon, ref mi)) {
+                            if (rect.Left < mi.rcWork.Left) rect.Left = mi.rcWork.Left;
+                            if (rect.Top < mi.rcWork.Top) rect.Top = mi.rcWork.Top;
+                            if (rect.Right > mi.rcWork.Right) rect.Right = mi.rcWork.Right;
+                            if (rect.Bottom > mi.rcWork.Bottom) rect.Bottom = mi.rcWork.Bottom;
+                        }
+                    }
+                } catch {}
+            }
+            return (rect.Right - rect.Left) > 0 && (rect.Bottom - rect.Top) > 0;
+        }
+
+        private static double GetScaleForWindow(IntPtr hWnd) {
+            try {
+                uint dpi = GetDpiForWindow(hWnd);
+                if (dpi >= 72 && dpi <= 480) return dpi / 96.0;
+            } catch {}
+            return 1.0;
+        }
+
+        public static bool SyncHudPosition(bool force) {
+            if (_hudHwnd == IntPtr.Zero || _targetHwnd == IntPtr.Zero) return false;
+            if (!IsWindow(_targetHwnd)) return false;
+
+            if (IsIconic(_targetHwnd) || !IsWindowVisible(_targetHwnd)) {
+                if (!_hudHiddenByTarget) {
+                    ShowWindow(_hudHwnd, SW_HIDE);
+                    _hudHiddenByTarget = true;
+                }
+                return false;
+            }
+
+            if (_dockMode == "free") {
+                if (_hudHiddenByTarget) {
+                    ShowWindow(_hudHwnd, SW_SHOWNOACTIVATE);
+                    _hudHiddenByTarget = false;
+                }
+                return true;
+            }
+
+            RECT targetRect;
+            if (!GetVisualWindowRect(_targetHwnd, out targetRect)) return false;
+
+            RECT hudRect;
+            if (!GetWindowRect(_hudHwnd, out hudRect)) return false;
+            int hudW = hudRect.Right - hudRect.Left;
+            int hudH = hudRect.Bottom - hudRect.Top;
+            if (hudW < 20 || hudH < 20) return false;
+
+            double scale = GetScaleForWindow(_targetHwnd);
+            int tx;
+            int ty;
+            if (_dockMode == "top-center") {
+                tx = targetRect.Left + ((targetRect.Right - targetRect.Left) - hudW) / 2;
+                ty = targetRect.Top + (int)Math.Round(4.0 * scale);
+            } else {
+                tx = targetRect.Left + (int)Math.Round(8.0 * scale);
+                ty = targetRect.Bottom - hudH - (int)Math.Round(42.0 * scale);
+            }
+
+            if (force || tx != _lastX || ty != _lastY) {
+                SetWindowPos(_hudHwnd, IntPtr.Zero, tx, ty, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                _lastX = tx;
+                _lastY = ty;
+            }
+
+            if (_hudHiddenByTarget) {
+                ShowWindow(_hudHwnd, SW_SHOWNOACTIVATE);
+                _hudHiddenByTarget = false;
+            }
+            return true;
+        }
+
+        public static bool IsTargetValid() {
+            return _targetHwnd != IntPtr.Zero && IsWindow(_targetHwnd);
+        }
+
         public static TargetWindowInfo FindAntigravityWindow() {
             var procCache = new Dictionary<uint, string>();
             IntPtr bestHwnd = IntPtr.Zero;
+            uint bestPid = 0;
+            uint bestTid = 0;
             long bestArea = 0;
             RECT bestRect = new RECT();
             bool bestIconic = false;
@@ -383,7 +690,7 @@ namespace Win32 {
                 if (GetWindowTextLength(hWnd) <= 0) return true;
 
                 uint pid = 0;
-                GetWindowThreadProcessId(hWnd, out pid);
+                uint tid = GetWindowThreadProcessId(hWnd, out pid);
                 if (pid == 0) return true;
 
                 string procName;
@@ -402,12 +709,16 @@ namespace Win32 {
 
                 bool iconic = IsIconic(hWnd);
                 RECT r;
-                if (!GetWindowRect(hWnd, out r)) return true;
+                if (!GetVisualWindowRect(hWnd, out r)) {
+                    if (!GetWindowRect(hWnd, out r)) return true;
+                }
                 long w = (long)(r.Right - r.Left);
                 long h = (long)(r.Bottom - r.Top);
                 if (iconic) {
                     if (bestHwnd == IntPtr.Zero) {
                         bestHwnd = hWnd;
+                        bestPid = pid;
+                        bestTid = tid;
                         bestIconic = true;
                         bestRect = r;
                     }
@@ -418,6 +729,8 @@ namespace Win32 {
                 if (area > bestArea) {
                     bestArea = area;
                     bestHwnd = hWnd;
+                    bestPid = pid;
+                    bestTid = tid;
                     bestRect = r;
                     bestIconic = false;
                 }
@@ -426,6 +739,8 @@ namespace Win32 {
 
             return new TargetWindowInfo {
                 Hwnd = bestHwnd,
+                ProcessId = bestPid,
+                ThreadId = bestTid,
                 IsIconic = bestIconic,
                 Rect = bestRect
             };
@@ -553,7 +868,11 @@ try {
     $script:IsExpanded = $false
     $script:LastData = $null
     $script:LastDataFetch = [DateTime]::MinValue
+    $script:LastTargetProbe = [DateTime]::MinValue
     $script:OwnerAttached = [IntPtr]::Zero
+    $script:HudHwnd = [IntPtr]::Zero
+    $script:Revealed = $false
+    $script:FetchInFlight = $false
     $script:OrbitAngle = -1.57
     $script:IsThinking = $false
 
@@ -562,6 +881,10 @@ try {
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="AntigravityContextHud"
         WindowStyle="None"
+        WindowStartupLocation="Manual"
+        Left="-32000"
+        Top="-32000"
+        Opacity="0"
         AllowsTransparency="True"
         Background="Transparent"
         ShowInTaskbar="False"
@@ -879,6 +1202,7 @@ try {
     }
 
     function Apply-DockLayout {
+        [Win32.HudNative]::SetDockMode($script:Prefs.dock)
         if ($script:Prefs.dock -eq 'top-center') {
             $blPanel.Visibility = [System.Windows.Visibility]::Collapsed
             $tcPanel.Visibility = [System.Windows.Visibility]::Visible
@@ -893,65 +1217,44 @@ try {
     }
 
     function Update-DockPosition {
+        param([switch]$Force)
         try {
-            $info = [Win32.HudNative]::FindAntigravityWindow()
-            if ($info.Hwnd -ne [IntPtr]::Zero) {
-                if ($script:OwnerAttached -ne $info.Hwnd) {
-                    try {
-                        $helper = New-Object System.Windows.Interop.WindowInteropHelper($window)
-                        if ($helper.Handle -ne [IntPtr]::Zero) {
+            if ($script:HudHwnd -eq [IntPtr]::Zero) {
+                $script:HudHwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
+            }
+            if ($script:HudHwnd -eq [IntPtr]::Zero) { return }
+
+            $needProbe = (-not [Win32.HudNative]::IsTargetValid()) -or ($script:OwnerAttached -eq [IntPtr]::Zero)
+            if ($needProbe) {
+                $nowProbe = [DateTime]::UtcNow
+                if ((-not $Force) -and (($nowProbe - $script:LastTargetProbe).TotalMilliseconds -lt 500)) {
+                    return
+                }
+                $script:LastTargetProbe = $nowProbe
+                $info = [Win32.HudNative]::FindAntigravityWindow()
+                if ($info.Hwnd -ne [IntPtr]::Zero) {
+                    if ($script:OwnerAttached -ne $info.Hwnd) {
+                        try {
+                            $helper = New-Object System.Windows.Interop.WindowInteropHelper($window)
                             $helper.Owner = $info.Hwnd
                             $window.Topmost = $false
                             $script:OwnerAttached = $info.Hwnd
-                        }
-                    } catch {}
-                }
-
-                if ($info.IsIconic) {
-                    if ($window.Visibility -ne [System.Windows.Visibility]::Hidden) {
-                        $window.Visibility = [System.Windows.Visibility]::Hidden
+                        } catch {}
+                    }
+                    [Win32.HudNative]::AttachTarget($script:HudHwnd, $info.Hwnd, $info.ProcessId, $info.ThreadId)
+                } else {
+                    if (-not $script:Revealed) {
+                        return
                     }
                     return
                 }
-                if ($window.Visibility -ne [System.Windows.Visibility]::Visible) {
-                    $window.Visibility = [System.Windows.Visibility]::Visible
-                    $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
-                    if ($hwnd -ne [IntPtr]::Zero) {
-                        [void][Win32.HudNative]::ShowWindow($hwnd, 4)
-                    }
-                }
+            }
 
-                if ($script:Prefs.dock -eq 'free') { return }
-
-                $scaleX = 1.0
-                $scaleY = 1.0
-                try {
-                    $src = [System.Windows.PresentationSource]::FromVisual($window)
-                    if ($null -ne $src -and $null -ne $src.CompositionTarget) {
-                        $m = $src.CompositionTarget.TransformFromDevice
-                        $scaleX = $m.M11
-                        $scaleY = $m.M22
-                    }
-                } catch {}
-
-                $dipLeft = $info.Rect.Left * $scaleX
-                $dipTop = $info.Rect.Top * $scaleY
-                $dipRight = $info.Rect.Right * $scaleX
-                $dipBottom = $info.Rect.Bottom * $scaleY
-                $dipW = $dipRight - $dipLeft
-
-                $wActual = if ($rootBorder.ActualWidth -gt 20) { $rootBorder.ActualWidth } else { 206.0 }
-                $hActual = if ($rootBorder.ActualHeight -gt 20) { $rootBorder.ActualHeight } else { 134.0 }
-
-                if ($script:Prefs.dock -eq 'top-center') {
-                    $window.Left = $dipLeft + (($dipW - $wActual) / 2.0)
-                    $window.Top = $dipTop + 4.0
-                } else {
-                    $window.Left = $dipLeft + 8.0
-                    $window.Top = $dipBottom - $hActual - 42.0
-                }
-            } else {
-                $window.Topmost = $true
+            $synced = [Win32.HudNative]::SyncHudPosition([bool]$Force)
+            if ($synced -and (-not $script:Revealed)) {
+                $script:Revealed = $true
+                $window.Opacity = 1.0
+                [void][Win32.HudNative]::ShowWindow($script:HudHwnd, 4)
             }
         } catch {}
     }
@@ -985,10 +1288,10 @@ try {
         return [PSCustomObject]@{ items = $list; extraCount = $extra }
     }
 
-    function Render-Data {
-        param([switch]$ForceRefresh)
+    function Apply-HudData {
+        param($data)
+        if ($null -eq $data) { return }
         try {
-            $data = Get-HudData -ForceRefresh:$ForceRefresh
             $script:LastData = $data
 
             $cur = $data.current
@@ -1226,6 +1529,57 @@ try {
         } catch {}
     }
 
+    function Request-HudData {
+        param([switch]$ForceRefresh)
+        if ($script:FetchInFlight -and (-not $ForceRefresh)) { return }
+
+        if ([string]::IsNullOrWhiteSpace($ApiUrl)) {
+            $localSnap = Get-LocalTranscriptSnapshot
+            $localSnap | Add-Member -NotePropertyName 'waveTokens' -NotePropertyValue $localSnap.recentStepTokens -Force
+            Apply-HudData $localSnap
+            return
+        }
+
+        $script:FetchInFlight = $true
+        try {
+            $url = Build-HudApiUrl -ForceRefresh:$ForceRefresh
+            $wc = New-Object System.Net.WebClient
+            $wc.Encoding = [System.Text.Encoding]::UTF8
+            $wc.CachePolicy = New-Object System.Net.Cache.RequestCachePolicy([System.Net.Cache.RequestCacheLevel]::NoCacheNoStore)
+            $wc.Add_DownloadStringCompleted({
+                param($sender, $ev)
+                $script:FetchInFlight = $false
+                try {
+                    if ($null -eq $ev.Error -and (-not $ev.Cancelled) -and (-not [string]::IsNullOrWhiteSpace($ev.Result))) {
+                        $parsed = $ev.Result | ConvertFrom-Json
+                        if ($null -ne $parsed) {
+                            Apply-HudData (Merge-HudPayload $parsed)
+                            return
+                        }
+                    }
+                    $fallback = Get-LocalTranscriptSnapshot
+                    $fallback | Add-Member -NotePropertyName 'waveTokens' -NotePropertyValue $fallback.recentStepTokens -Force
+                    Apply-HudData $fallback
+                } catch {
+                } finally {
+                    try { $sender.Dispose() } catch {}
+                }
+            })
+            $wc.DownloadStringAsync([Uri]$url)
+        } catch {
+            $script:FetchInFlight = $false
+        }
+    }
+
+    function Render-Data {
+        param([switch]$ForceRefresh)
+        if ($ForceRefresh -or ($null -eq $script:LastData)) {
+            Request-HudData -ForceRefresh:$ForceRefresh
+        } else {
+            Apply-HudData $script:LastData
+        }
+    }
+
     $cycleSkin = {
         $idx = [array]::IndexOf($script:SkinNames, $script:Prefs.skin)
         $nextIdx = ($idx + 1) % $script:SkinNames.Count
@@ -1252,7 +1606,7 @@ try {
         Save-Prefs
         Apply-DockLayout
         $window.UpdateLayout()
-        Update-DockPosition
+        Update-DockPosition -Force
     }
 
     $toggleExpand = {
@@ -1267,7 +1621,7 @@ try {
             $tcExpandBtn.Content = $iconDown
         }
         $window.UpdateLayout()
-        Update-DockPosition
+        Update-DockPosition -Force
     }
 
     $hideHud = {
@@ -1328,7 +1682,7 @@ try {
         Save-Prefs
         Apply-DockLayout
         $window.UpdateLayout()
-        Update-DockPosition
+        Update-DockPosition -Force
     })
     [void]$menu.Items.Add($dockBlItem)
 
@@ -1339,7 +1693,7 @@ try {
         Save-Prefs
         Apply-DockLayout
         $window.UpdateLayout()
-        Update-DockPosition
+        Update-DockPosition -Force
     })
     [void]$menu.Items.Add($dockTcItem)
 
@@ -1389,26 +1743,31 @@ try {
 
     $rootBorder.ContextMenu = $menu
 
+    $script:LastHousekeeping = [DateTime]::MinValue
     $tickTimer = New-Object System.Windows.Threading.DispatcherTimer
     $tickTimer.Interval = [TimeSpan]::FromMilliseconds(150)
     $tickTimer.Add_Tick({
-        try {
-            if (Test-Path -LiteralPath $instanceFile -PathType Leaf) {
-                $inst = Get-Content -LiteralPath $instanceFile -Raw | ConvertFrom-Json
-                if ([int]$inst.pid -ne $PID) {
-                    $script:ExitCode = 0
-                    $window.Close()
-                    return
+        $nowUtc = [DateTime]::UtcNow
+        if (($nowUtc - $script:LastHousekeeping).TotalMilliseconds -ge 1000) {
+            $script:LastHousekeeping = $nowUtc
+            try {
+                if (Test-Path -LiteralPath $instanceFile -PathType Leaf) {
+                    $inst = Get-Content -LiteralPath $instanceFile -Raw | ConvertFrom-Json
+                    if ([int]$inst.pid -ne $PID) {
+                        $script:ExitCode = 0
+                        $window.Close()
+                        return
+                    }
                 }
-            }
-            if ($ParentPid -gt 0) {
-                if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
-                    $script:ExitCode = 0
-                    $window.Close()
-                    return
+                if ($ParentPid -gt 0) {
+                    if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+                        $script:ExitCode = 0
+                        $window.Close()
+                        return
+                    }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
 
         if ($script:IsThinking) {
             $script:OrbitAngle += 0.24
@@ -1420,9 +1779,9 @@ try {
 
         Update-DockPosition
 
-        if (([DateTime]::UtcNow - $script:LastDataFetch).TotalMilliseconds -ge 2000) {
-            $script:LastDataFetch = [DateTime]::UtcNow
-            Render-Data
+        if (($nowUtc - $script:LastDataFetch).TotalMilliseconds -ge 2000) {
+            $script:LastDataFetch = $nowUtc
+            Request-HudData
         }
     })
 
@@ -1432,32 +1791,47 @@ try {
         $script:OwnerAttached = $initialWin.Hwnd
         $window.Topmost = $false
     } else {
-        $window.Topmost = $true
+        $window.Topmost = $false
     }
 
     Apply-Skin
     Apply-DockLayout
 
-    $window.Add_Loaded({
-        $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
-        if ($hwnd -ne [IntPtr]::Zero) {
-            [void][Win32.HudNative]::ShowWindow($hwnd, 4)
+    $window.Add_SourceInitialized({
+        $script:HudHwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
+        if ($script:HudHwnd -ne [IntPtr]::Zero) {
+            [Win32.HudNative]::PrepareHudWindow($script:HudHwnd)
         }
-        $script:LastDataFetch = [DateTime]::UtcNow
-        Render-Data -ForceRefresh
+    })
+
+    $window.Add_SizeChanged({
+        if ($script:Revealed -and $script:HudHwnd -ne [IntPtr]::Zero) {
+            [void][Win32.HudNative]::SyncHudPosition($true)
+        }
+    })
+
+    $window.Add_Loaded({
+        $script:HudHwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
+        if ($script:HudHwnd -ne [IntPtr]::Zero) {
+            [Win32.HudNative]::PrepareHudWindow($script:HudHwnd)
+        }
         $window.UpdateLayout()
-        Update-DockPosition
+        Update-DockPosition -Force
+        $script:LastDataFetch = [DateTime]::UtcNow
+        Request-HudData -ForceRefresh
         $tickTimer.Start()
     })
 
     $window.Add_Closed({
         $tickTimer.Stop()
+        [Win32.HudNative]::UninstallHooks()
         [System.Windows.Threading.Dispatcher]::ExitAllFrames()
     })
 
     $window.Show()
     [System.Windows.Threading.Dispatcher]::Run()
 } finally {
+    try { [Win32.HudNative]::UninstallHooks() } catch {}
     try { $mutex.ReleaseMutex() } catch {}
     $mutex.Dispose()
 }
